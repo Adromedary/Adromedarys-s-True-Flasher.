@@ -298,12 +298,14 @@ namespace TrueFlasher
         readonly int fd;
         readonly IntPtr raw, buf;
         readonly long length;
+        readonly string sysName;
 
         public long Length { get { return length; } }
         public int MaxTransfer { get { return BufSize; } }
 
         public LinuxDisk(string path, long size)
         {
+            sysName = System.IO.Path.GetFileName(LibC.RealPath(path) ?? path);
             fd = LibC.open(path, LibC.O_RDWR | LibC.O_DIRECT | LibC.O_SYNC | LibC.O_EXCL, 0);
             if (fd < 0)
             {
@@ -322,11 +324,29 @@ namespace TrueFlasher
             return e == 6 || e == 19 || e == 123 || e == 108 || e == 9;
         }
 
+        /// <summary>Is the drive still attached? After an unplug (or when the kernel gives up on a
+        /// frozen controller) the sysfs entry disappears, its state turns "offline", or its size drops to 0.
+        /// I/O then usually fails with a plain EIO, which on its own looks like a bad sector.</summary>
+        bool Present()
+        {
+            string b = "/sys/block/" + sysName;
+            if (!Directory.Exists(b)) return false;
+            try
+            {
+                string st = File.Exists(b + "/device/state") ? File.ReadAllText(b + "/device/state").Trim() : "running";
+                if (st == "offline" || st == "deleted" || st == "blocked") return false;
+                long sectors;
+                if (long.TryParse(File.ReadAllText(b + "/size").Trim(), out sectors) && sectors == 0) return false;
+            }
+            catch { }
+            return true;
+        }
+
         Exception Fail(string op, long offset)
         {
             int e = Marshal.GetLastWin32Error();
             string msg = op + " at " + Engine.Gb(offset) + ": " + LibC.Error(e) + " (errno " + e + ")";
-            if (IsGone(e)) return new DeviceGoneException(msg, e);
+            if (IsGone(e) || !Present()) return new DeviceGoneException(msg + " - the drive is no longer attached", e);
             return new MediaIOException(msg, e);
         }
 

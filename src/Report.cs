@@ -18,6 +18,8 @@ namespace TrueFlasher
         public string How = "";
         public long RealBytes = -1;     // measured capacity that holds data
         public long SafeBytes = -1;     // recommended partition size
+        public bool RealIsLowerBound;   // RealBytes is "at least" (drive died before full verification)
+        public bool RealIsEstimate;     // RealBytes is "about" (from the quick probe only)
         public bool IsFake { get { return Kind == VerdictKind.Fake; } }
         public List<string> Lines = new List<string>();
 
@@ -38,7 +40,27 @@ namespace TrueFlasher
             Report r = new Report();
             VerifyResult v = fill != null ? fill.Verify : null;
 
-            if (fill != null && fill.Ran && v != null && v.Pages > 0)
+            if (fill != null && fill.Ran && fill.DeviceGone)
+            {
+                // The drive froze and/or disconnected. A full read-back is impossible, so the last
+                // clean spot check is the best measurement available (a lower bound).
+                r.Kind = VerdictKind.Fake;
+                r.RealIsLowerBound = true;
+                long known = fill.LastCleanCheckBytes;
+                if (v != null && !v.DeviceGone && v.Ok * P > known) known = v.Ok * P;
+                r.RealBytes = known;
+                r.Verdict = fill.Froze
+                    ? "FAKE (very likely) - the drive froze after " + Engine.Gb(fill.WrittenBytes) + " was written"
+                    : "FAKE (very likely) - the drive disconnected after " + Engine.Gb(fill.WrittenBytes) + " was written";
+                r.How = (fill.Froze
+                        ? "It stopped responding for " + Engine.Eta(fill.FrozeSeconds) + " and then disappeared. "
+                        : "") +
+                        "Fake controllers often lock up when pushed past their real flash. " +
+                        (known > 0 ? "Everything up to " + Engine.Gb(known) + " checked out clean."
+                                   : "It failed before the first spot check, so no capacity could be confirmed.");
+                r.SafeBytes = Safe(known, 0.90);
+            }
+            else if (fill != null && fill.Ran && v != null && v.Pages > 0)
             {
                 long okB = v.Ok * P;
                 long checkedB = v.Pages * P;
@@ -76,6 +98,9 @@ namespace TrueFlasher
                     else if (v.Moved > 0 && v.Moved * 2 >= v.Bad && v.AliasPages > 0)
                         r.How = "Wraparound: addresses past " + Engine.Gb(v.AliasPages * P) +
                                 " loop back to the start and overwrite older data.";
+                    else if (fill.WriteError && fill.Froze)
+                        r.How = "The drive froze for " + Engine.Eta(fill.FrozeSeconds) + " at " + Engine.Gb(fill.WrittenBytes) +
+                                " and then refused to write - typical of a fake controller that has run out of real flash.";
                     else if (fill.WriteError && v.Bad == 0)
                         r.How = "The drive refuses writes beyond " + Engine.Gb(fill.WrittenBytes) + ".";
                     else if (v.FirstBadPage >= 0 && edge < checkedB / 10)
@@ -90,14 +115,28 @@ namespace TrueFlasher
                         r.How += " (read-back was not completed, so the figure is a lower bound)";
                 }
             }
-            else if (fill != null && fill.Ran && fill.DeviceGone)
+            else if (probe != null && probe.Ran && probe.DeviceGone)
             {
                 r.Kind = VerdictKind.Fake;
-                r.Verdict = "FAKE (very likely) - the drive disconnected after " + Engine.Gb(fill.WrittenBytes) + " was written";
-                r.RealBytes = fill.LastCleanCheckBytes;
-                r.How = "Fake controllers often crash when pushed past their real flash. The last clean check was at " +
-                        Engine.Gb(fill.LastCleanCheckBytes) + ".";
-                r.SafeBytes = Safe(fill.LastCleanCheckBytes, 0.90);
+                const string retry = "Replug it and run the test again with the quick probe skipped for a verified figure.";
+                if (probe.GoneAtBytes > 0)
+                {
+                    r.RealIsEstimate = true;
+                    r.RealBytes = probe.LastAnsweredBytes;
+                    r.Verdict = "FAKE (very likely) - the drive " + (probe.Froze ? "froze" : "disconnected") +
+                                " when written at " + Engine.Gb(probe.GoneAtBytes);
+                    r.How = (probe.Froze ? "It stopped responding for " + Engine.Eta(probe.FrozeSeconds) + " and then disappeared. " : "") +
+                            "It accepted writes up to " + Engine.Gb(probe.LastAnsweredBytes) + ", so the real size is about " +
+                            (Engine.Gb(probe.LastAnsweredBytes) == Engine.Gb(probe.GoneAtBytes)
+                                ? Engine.Gb(probe.LastAnsweredBytes)
+                                : Engine.Gb(probe.LastAnsweredBytes) + " - " + Engine.Gb(probe.GoneAtBytes)) + ". " + retry;
+                    r.SafeBytes = Safe(probe.LastAnsweredBytes, 0.90);
+                }
+                else
+                {
+                    r.Verdict = "The drive disconnected during the quick probe";
+                    r.How = "Fake controllers often lock up when written past their real flash. " + retry;
+                }
             }
             else if (probe != null && probe.Ran)
             {
@@ -122,10 +161,10 @@ namespace TrueFlasher
             r.Lines.Add("Claimed size   : " + Size(claimed));
             r.Lines.Add("Verdict        : " + r.Verdict);
             if (r.RealBytes >= 0)
-                r.Lines.Add("Real capacity  : " + Size(r.RealBytes) +
+                r.Lines.Add("Real capacity  : " + (r.RealIsLowerBound ? "at least " : r.RealIsEstimate ? "about " : "") + Size(r.RealBytes) +
                     (claimed > 0 && r.Kind == VerdictKind.Fake ? string.Format("  = {0:P1} of the claim", r.RealBytes / (double)claimed) : ""));
             if (r.How.Length > 0) r.Lines.Add("Behaviour      : " + r.How);
-            if (r.SafeBytes > 0) r.Lines.Add("Safe size      : " + (r.SafeBytes / MiB).ToString("N0") + " MB  (partition size to use)");
+            if (r.SafeBytes > 0) r.Lines.Add("Safe size      : " + (r.SafeBytes / MiB).ToString("N0") + " MiB  (" + Engine.Gb(r.SafeBytes) + " - the partition size to use)");
             r.Lines.Add("");
 
             if (probe != null && probe.Ran)
@@ -144,10 +183,11 @@ namespace TrueFlasher
                 else if (fill.ReachedEnd) s2 += ". Reached the end of the drive";
                 else if (fill.UserStopped) s2 += ". Stopped by user";
                 if (fill.WriteError) s2 += ". " + fill.ErrorText;
-                if (fill.DeviceGone) s2 += ". Device disconnected: " + fill.ErrorText;
+                if (fill.DeviceGone) s2 += fill.WriteError ? ". The drive then stopped answering altogether"
+                                                           : ". Device disconnected: " + fill.ErrorText;
                 r.Lines.Add(s2);
             }
-            if (v != null)
+            if (v != null && v.Pages > 0)
             {
                 r.Lines.Add(string.Format("Stage 3 verify : {0} read{1} in {2}{3}",
                     Engine.Gb(v.Pages * P),

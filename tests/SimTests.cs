@@ -29,9 +29,22 @@ namespace TrueFlasher.Tests
             for (int i = 0; i < count / P; i++)
                 if (!ReadPage(offset / P + i, buf, i * P)) Array.Clear(buf, i * P, P);
         }
+        // Pages written by the engine are fully determined by (run id, page index), so the
+        // simulated "flash" keeps just those 16 bytes and regenerates the 4 KiB on read.
+        // That keeps a simulated multi-GB drive within a few MB of RAM.
         protected static byte[] Copy(byte[] src, int off)
         {
-            byte[] b = new byte[P]; Buffer.BlockCopy(src, off, b, 0, P); return b;
+            byte[] b = new byte[16]; Buffer.BlockCopy(src, off + 8, b, 0, 16); return b;
+        }
+
+        [ThreadStatic] static ulong[] scratch;
+        [ThreadStatic] static byte[] pageBuf;
+
+        protected static void Expand(byte[] stored, byte[] dst, int off)
+        {
+            if (scratch == null) { scratch = new ulong[Pattern.Words]; pageBuf = new byte[P]; }
+            Pattern.Fill(pageBuf, BitConverter.ToUInt64(stored, 0), (long)BitConverter.ToUInt64(stored, 8), 1, scratch);
+            Buffer.BlockCopy(pageBuf, 0, dst, off, P);
         }
     }
 
@@ -44,7 +57,7 @@ namespace TrueFlasher.Tests
         protected override bool ReadPage(long pg, byte[] d, int o)
         {
             byte[] b; if (!store.TryGetValue(pg % realPages, out b)) return false;
-            Buffer.BlockCopy(b, 0, d, o, P); return true;
+            Expand(b, d, o); return true;
         }
     }
 
@@ -83,7 +96,7 @@ namespace TrueFlasher.Tests
         protected override bool ReadPage(long pg, byte[] d, int o)
         {
             byte[] b; if (!store.TryGetValue(pg, out b)) return false;
-            Buffer.BlockCopy(b, 0, d, o, P); return true;
+            Expand(b, d, o); return true;
         }
     }
 
@@ -101,7 +114,7 @@ namespace TrueFlasher.Tests
         protected override bool ReadPage(long pg, byte[] d, int o)
         {
             byte[] b; if (!store.TryGetValue(pg, out b)) return false;
-            Buffer.BlockCopy(b, 0, d, o, P); return true;
+            Expand(b, d, o); return true;
         }
     }
 
@@ -114,7 +127,34 @@ namespace TrueFlasher.Tests
         protected override bool ReadPage(long pg, byte[] d, int o)
         {
             byte[] b; if (!store.TryGetValue(pg, out b)) return false;
-            Buffer.BlockCopy(b, 0, d, o, P); return true;
+            Expand(b, d, o); return true;
+        }
+    }
+
+    /// <summary>Freezes on the first write past the real size (like a fake controller locking up),
+    /// then disappears. goneAsEio = the OS reports plain I/O errors instead of "device gone".</summary>
+    class FreezeDevice : SimDevice
+    {
+        long realPages; bool goneAsEio; volatile bool unplugged;
+        Dictionary<long, byte[]> store = new Dictionary<long, byte[]>();
+        public FreezeDevice(long claimedBytes, long realBytes, bool goneAsEio)
+        { claimed = claimedBytes; realPages = realBytes / P; this.goneAsEio = goneAsEio; }
+        void Dead()
+        {
+            if (goneAsEio) throw new MediaIOException("Input/output error", 5);
+            throw new DeviceGoneException("No such device", 19);
+        }
+        protected override void WritePage(long pg, byte[] s, int o)
+        {
+            if (unplugged) Dead();
+            if (pg >= realPages) { System.Threading.Thread.Sleep(150); unplugged = true; Dead(); }
+            store[pg] = Copy(s, o);
+        }
+        protected override bool ReadPage(long pg, byte[] d, int o)
+        {
+            if (unplugged) Dead();
+            byte[] b; if (!store.TryGetValue(pg, out b)) return false;
+            Expand(b, d, o); return true;
         }
     }
 
@@ -146,6 +186,7 @@ namespace TrueFlasher.Tests
             c.EarlyChecks = new long[] { 4 * MiB, 8 * MiB, 16 * MiB, 32 * MiB };
             c.RecentExclude = 1 * MiB;
             c.SamplePages = 512;
+            c.FrozenSeconds = 0.1;
             return c;
         }
 
@@ -156,24 +197,31 @@ namespace TrueFlasher.Tests
 
         static void Run(string name, IBlockDevice dev, long realBytes, VerdictKind expect, QuietUi ui)
         {
+            Run(name, dev, realBytes, expect, ui, true);
+        }
+
+        static void Run(string name, IBlockDevice dev, long realBytes, VerdictKind expect, QuietUi ui, bool probe)
+        {
             bool expectFake = expect == VerdictKind.Fake;
             Engine e = new Engine(dev, ui, SmallConfig());
             DateTime t0 = DateTime.Now;
-            ProbeResult pr = e.QuickProbe();
-            FillResult fr = e.FillTest(null);
+            // same flow as the real front ends: no fill if the drive died during the probe
+            ProbeResult pr = probe ? e.QuickProbe() : null;
+            FillResult fr = pr != null && pr.DeviceGone ? null : e.FillTest(null);
             Report rep = Report.Build("sim", dev.Length, pr, fr);
 
             long measured = rep.RealBytes;
             double err = realBytes > 0 ? Math.Abs(measured - realBytes) / (double)realBytes : 0;
             bool fakeOk = rep.Kind == expect;
-            bool sizeOk = expect == VerdictKind.Partial || err <= 0.02;
+            bool sizeOk = expect == VerdictKind.Partial || err <= 0.02 ||
+                          (rep.RealIsLowerBound && measured <= realBytes && measured >= realBytes / 2 && rep.Verdict.Contains("froze"));
             bool safeOk = !expectFake || (rep.SafeBytes > 0 && rep.SafeBytes <= realBytes);
             bool pass = fakeOk && sizeOk && safeOk;
             if (!pass) failures++;
 
             Console.WriteLine("{0}  {1,-34} real {2,9}  measured {3,9}  err {4,5:P1}  written {5,9}  stage1 est {6,9}  safe {7,9}  {8}  ({9:F1}s)",
                 pass ? "PASS" : "FAIL", name, Engine.Gb(realBytes), Engine.Gb(measured), err,
-                Engine.Gb(fr.WrittenBytes), pr.EstimateBytes > 0 ? Engine.Gb(pr.EstimateBytes) : "-",
+                fr != null ? Engine.Gb(fr.WrittenBytes) : "-", pr != null && pr.EstimateBytes > 0 ? Engine.Gb(pr.EstimateBytes) : "-",
                 rep.SafeBytes > 0 ? Engine.Gb(rep.SafeBytes) : "-", rep.Verdict,
                 (DateTime.Now - t0).TotalSeconds);
             GC.Collect();
@@ -193,6 +241,10 @@ namespace TrueFlasher.Tests
             Run("recycle RANDOM, real 700 MiB", new RecycleDevice(claim, 700 * MiB, true), 700 * MiB, true);
             Run("blank above 333 MiB", new EdgeDevice(claim, 333 * MiB, false), 333 * MiB, true);
             Run("write error above 250 MiB", new EdgeDevice(claim, 250 * MiB, true), 250 * MiB, true);
+            Run("freezes past 300 MiB, then gone", new FreezeDevice(claim, 300 * MiB, false), 300 * MiB, true);
+            Run("freezes past 300 MiB, then EIO", new FreezeDevice(claim, 300 * MiB, true), 300 * MiB, true);
+            Run("freezes, no probe, then gone", new FreezeDevice(claim, 300 * MiB, false), 300 * MiB, VerdictKind.Fake, new QuietUi(), false);
+            Run("freezes, no probe, then EIO", new FreezeDevice(claim, 300 * MiB, true), 300 * MiB, VerdictKind.Fake, new QuietUi(), false);
             Run("genuine 768 MiB, 3 MiB bad spot", new BadSpotDevice(768 * MiB, 500 * MiB, 503 * MiB), 768 * MiB - 3 * MiB, VerdictKind.Faulty, new QuietUi());
             QuietUi stopper = new QuietUi(); stopper.StopAfterStatusCalls = 1;
             Run("genuine 512 MiB, user stops early", new EdgeDevice(512 * MiB, 512 * MiB, false), 0, VerdictKind.Partial, stopper);

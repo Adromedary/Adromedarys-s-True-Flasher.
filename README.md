@@ -22,6 +22,15 @@ Safe size      : 28,733 MB  (partition size to use)
 
 ---
 
+## What's new in 1.0.1
+
+- **Drives that freeze are handled.** Many fake controllers lock up completely once their real flash is full, instead of returning an error. Before, True Flasher just looked stuck. Now:
+  - a **watchdog** shows "Drive not responding for 1m 40s (write at 36.05 GB)" after 30 seconds, and explains that unplugging the drive lets the test finish
+  - an unplugged or dead drive is recognised as **disconnected** (not as a drive full of bad sectors), and the verdict uses everything verified up to that point: *"FAKE: froze after 36.05 GB written, at least 35.43 GB checked out clean"*
+- **The quick probe now writes bottom-up.** A freezing fake used to lock up on the probe's very first write (at the top of the claimed size). Now it answers every probe below its real size and freezes on the first one above it, which pins the real size to within one probe step in about a minute.
+- **Skip quick probe** option (GUI checkbox, `--no-probe` on the command line) to measure a drive exactly after it froze during the probe.
+- Wraparound period is now taken as the greatest common divisor of all mirrored distances, which is more accurate on small fakes.
+
 ## Why not H2testw / ValiDrive?
 
 | | H2testw | ValiDrive | **True Flasher** |
@@ -45,7 +54,7 @@ Every 4 KiB page True Flasher writes is stamped with a magic tag, a random per-r
 - **corrupt / unreadable**: damaged flash or I/O errors
 
 ### Stage 1: Quick probe (~1 minute)
-Stamps the first 64 MiB, then single stamped pages across the entire claimed size. These cover a power-of-two grid plus both sides of every power-of-two boundary, written **top-down**. If high addresses mirror back onto low ones, the later low write overwrites them and the high probe reads back foreign data. That reveals the wraparound period directly. If data above some point just vanishes, it binary-searches the edge to 1 MiB. Most cheap fakes are caught here within a minute.
+Stamps the first 64 MiB, then single stamped pages across the entire claimed size. These cover a power-of-two grid plus both sides of every power-of-two boundary, written **bottom-up**. If high addresses mirror back onto low ones, a probe's data turns up at the wrong address, and the distances involved reveal the wraparound period. If data above some point just vanishes, it binary-searches the edge to 1 MiB. If the drive **freezes** on a probe, the real size lies between that probe and the previous one. Most cheap fakes are caught here within a minute.
 
 ### Stage 2: Fill with spot checks
 Writes the drive sequentially from the start. At checkpoints (16, 32, 64 … 512 MiB, then every 1 GiB) it re-reads a sample of **everything written so far**:
@@ -124,6 +133,7 @@ Building needs the .NET 8 SDK (`sudo apt install dotnet-sdk-8.0`). Without it, `
 | Genuine 512 MiB and 6 GiB loop devices | ✅ GENUINE, every byte verified |
 | Fake: claims 2 GiB, only 300 MiB of real storage behind it (kernel returns `ENOSPC` past that) | ✅ FAKE, measured 0.31 GB, exactly the backing size |
 | Fix on that fake | ✅ 284 MB FAT32 partition labelled `USB 297MB`; random data written over the whole partition read back byte-identical |
+| **Freezing fake**: claims 2 GiB, stores 300 MiB, and any write past that hangs in the kernel until "unplugged" (FUSE-backed loop device) | ✅ watchdog appears after 30 s; after unplugging: *FAKE, froze after 0.31 GB*, at least 0.27 GB clean (probe skipped), or *about 0.31 GB* (with the probe) |
 
 ## Windows console version
 `TrueFlasherCLI.exe` does the same from a Windows terminal, for scripting or logs:
@@ -169,6 +179,8 @@ The source is plain C# 5 with no dependencies, so it also builds with Visual Stu
 | Write errors above 250 MiB | FAKE | ✅ within 0.8% |
 | Genuine 768 MiB with a 3 MiB bad spot | FAULTY (not fake) | ✅ |
 | Genuine drive, user stops early | PARTIAL | ✅ |
+| Freezes past 300 MiB during the probe, then disconnects / returns I/O errors | FAKE, real size pinned by the probe | ✅ within 1.3% |
+| Freezes past 300 MiB during the fill (probe skipped), then disconnects / I/O errors | FAKE, lower bound from last clean check | ✅ |
 
 ## Safety
 

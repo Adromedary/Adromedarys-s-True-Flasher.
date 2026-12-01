@@ -34,6 +34,7 @@ namespace TrueFlasher
         public long RecentExclude = 16L << 20;        // skip the newest data (may sit in drive cache)
         public int ChunkBytes = 4 << 20;              // sequential transfer size
         public long BinarySearchResolution = 1L << 20;
+        public double FrozenSeconds = 20;             // an operation this slow before failing = the drive froze
     }
 
     public class ProbeResult
@@ -45,6 +46,10 @@ namespace TrueFlasher
         public long EstimateBytes = -1;  // stage 1 estimate of real capacity
         public string Behaviour = "";
         public double Seconds;
+        public bool Froze;                    // the drive hung on a probe write before disappearing
+        public double FrozeSeconds;
+        public long GoneAtBytes = -1;         // probe write that killed the drive
+        public long LastAnsweredBytes = -1;   // highest address written successfully before that
     }
 
     public class VerifyResult
@@ -63,6 +68,8 @@ namespace TrueFlasher
         public bool Ran;
         public long WrittenBytes, LastCleanCheckBytes, LossDetectedAtBytes = -1;
         public bool ReachedEnd, UserStopped, WriteError, DeviceGone, OutOfFlash;
+        public bool Froze;                // the failing operation hung for a long time first
+        public double FrozeSeconds;
         public int ChecksFailed;
         public string ErrorText = "";
         public long FirstFailPage = -1;
@@ -77,6 +84,10 @@ namespace TrueFlasher
         const int P = Pattern.PageSize;
 
         readonly IBlockDevice dev;
+        readonly IoMonitor monitor;
+
+        /// <summary>Timing of the operation in flight - front ends poll it to show "drive not responding".</summary>
+        public IoMonitor Monitor { get { return monitor; } }
         readonly IUi ui;
         readonly EngineConfig cfg;
         readonly long totalPages;
@@ -90,7 +101,8 @@ namespace TrueFlasher
 
         public Engine(IBlockDevice device, IUi ui, EngineConfig config)
         {
-            dev = device; this.ui = ui; cfg = config;
+            monitor = device as IoMonitor ?? new IoMonitor(device);
+            dev = monitor; this.ui = ui; cfg = config;
             totalPages = dev.Length / P;
             int cb = Math.Min(cfg.ChunkBytes, dev.MaxTransfer);
             chunkPages = Math.Max(1, cb / P);
@@ -120,13 +132,28 @@ namespace TrueFlasher
             int v; d.TryGetValue(key, out v); d[key] = v + 1;
         }
 
-        /// <summary>Wraparound period: the smallest distance seen; mod-N mirroring produces multiples of it.</summary>
+        /// <summary>Wraparound period. Mirroring (address mod N) makes every distance seen a multiple
+        /// of N, so the greatest common divisor of the distances recovers N - whichever of several
+        /// mirrored writes landed last. Falls back to the smallest distance if the GCD is implausibly
+        /// small (irregular mapping rather than true mirroring).</summary>
         static long PickPeriod(Dictionary<long, int> d, out int votes)
         {
-            long best = -1; votes = 0;
+            long min = -1, g = 0; votes = 0;
             foreach (KeyValuePair<long, int> kv in d)
-                if (best < 0 || kv.Key < best) { best = kv.Key; votes = kv.Value; }
-            return best;
+            {
+                if (min < 0 || kv.Key < min) min = kv.Key;
+                g = Gcd(g, kv.Key);
+                votes += kv.Value;
+            }
+            if (min < 0) return -1;
+            long floor = Math.Max(1, (1L << 20) / P);          // a period under 1 MiB is not a real drive
+            return g >= floor ? g : min;
+        }
+
+        static long Gcd(long a, long b)
+        {
+            while (b != 0) { long t = a % b; a = b; b = t; }
+            return a;
         }
 
         public static string Gb(long bytes)
@@ -152,7 +179,13 @@ namespace TrueFlasher
                     int n = (int)Math.Min(chunkPages, end - p);
                     bool chunkOk = true;
                     try { dev.Read(p * P, chunk, n * P); }
-                    catch (MediaIOException) { chunkOk = false; }
+                    catch (MediaIOException)
+                    {
+                        chunkOk = false;
+                        // A whole chunk failed. If even the first page of the drive can no longer be
+                        // read, the drive is gone (unplugged / controller dead), not just damaged here.
+                        if (!Responsive()) throw new DeviceGoneException("the drive stopped answering reads", 0);
+                    }
 
                     for (int i = 0; i < n; i++)
                     {
@@ -188,6 +221,12 @@ namespace TrueFlasher
             v.AliasVotes = votes;
             v.Seconds = sw.Elapsed.TotalSeconds;
             return v;
+        }
+
+        bool Responsive()
+        {
+            try { dev.Read(0, onePage, P); return true; }
+            catch (MediaIOException) { return false; }
         }
 
         static void Tally(VerifyResult v, PageState st, long pg, long found, Dictionary<long, int> alias)
@@ -239,6 +278,8 @@ namespace TrueFlasher
             SortedSet<long> bad = new SortedSet<long>();
             List<long> probes = BuildProbes(winPages);
             r.Probes = probes.Count;
+            long writing = -1, answered = -1;      // page being written / highest page written OK
+            double failedWriteSecs = 0;            // how long the fatal write hung (before any re-check read)
 
             try
             {
@@ -247,26 +288,38 @@ namespace TrueFlasher
                 {
                     int n = (int)Math.Min(chunkPages, winPages - p);
                     Pattern.Fill(chunk, run, p, n, scratch);
+                    writing = p;
                     dev.Write(p * P, chunk, n * P);
                     p += n;
+                    answered = p - 1;
                     ui.Status(string.Format("Stage 1  stamping start of drive  {0:P0}", (double)p / winPages));
                     ui.Progress(1, 0.05 * p / winPages, p * P, 0, "stamping the start of the drive");
                 }
 
-                // 2) probes, top-down: if high addresses mirror onto low ones, the low (later) write
-                //    wins and the HIGH probe reads back foreign data -> failure shows where it belongs.
-                for (int i = probes.Count - 1; i >= 0; i--)
+                // 2) probes, bottom-up. Many fakes FREEZE on the first write past their real flash;
+                //    going upwards means everything below the real size is answered first, so a freeze
+                //    pins the real size between two probes instead of killing the drive on write #1.
+                //    Wraparound is still found: a higher probe overwrites a lower one, and the distance
+                //    between them (the mirroring period) is what we measure.
+                for (int i = 0; i < probes.Count; i++)
                 {
-                    try { WritePage(probes[i], run); }
-                    catch (MediaIOException) { bad.Add(probes[i]); }
+                    writing = probes[i];
+                    try { WritePage(probes[i], run); answered = probes[i]; }
+                    catch (MediaIOException)
+                    {
+                        failedWriteSecs = monitor.LastOpSeconds;
+                        if (!Responsive()) throw new DeviceGoneException("the drive stopped answering", 0);
+                        bad.Add(probes[i]);
+                    }
                     if ((i & 15) == 0)
                     {
-                        ui.Status(string.Format("Stage 1  writing probes  {0} / {1}", probes.Count - i, probes.Count));
-                        ui.Progress(1, 0.05 + 0.55 * (probes.Count - i) / probes.Count, 0, 0,
-                            "writing probe " + (probes.Count - i) + " of " + probes.Count);
+                        ui.Status(string.Format("Stage 1  writing probes  {0} / {1}", i + 1, probes.Count));
+                        ui.Progress(1, 0.05 + 0.55 * (i + 1) / probes.Count, 0, 0,
+                            "writing probe " + (i + 1) + " of " + probes.Count);
                         if (ui.StopRequested()) { r.Aborted = true; break; }
                     }
                 }
+                writing = -1;
 
                 if (!r.Aborted)
                 {
@@ -296,7 +349,24 @@ namespace TrueFlasher
                     }
                 }
             }
-            catch (DeviceGoneException) { r.DeviceGone = true; }
+            catch (DeviceGoneException)
+            {
+                r.DeviceGone = true;
+                if (writing >= 0)
+                {
+                    // the drive died on a write: report where, and how far it got
+                    r.GoneAtBytes = writing * P;
+                    r.LastAnsweredBytes = (answered + 1) * P;
+                    double hung = Math.Max(failedWriteSecs, monitor.LastOpSeconds);
+                    if (hung >= cfg.FrozenSeconds) { r.Froze = true; r.FrozeSeconds = hung; }
+                    r.EstimateBytes = r.LastAnsweredBytes;
+                    r.Behaviour = "the drive " + (r.Froze ? "froze" : "disconnected") + " when written at " + Gb(r.GoneAtBytes) +
+                                  " (it accepted writes up to " + Gb(r.LastAnsweredBytes) + ")";
+                }
+                else r.Behaviour = "the drive disconnected during the quick probe";
+                r.Seconds = sw.Elapsed.TotalSeconds;
+                return r;
+            }
             catch (MediaIOException ex)
             {
                 r.Behaviour = "the start of the drive cannot be written (" + ex.Message + ")";
@@ -419,6 +489,11 @@ namespace TrueFlasher
             return s;
         }
 
+        void NoteFreeze(FillResult f)
+        {
+            if (monitor.LastOpSeconds >= cfg.FrozenSeconds) { f.Froze = true; f.FrozeSeconds = monitor.LastOpSeconds; }
+        }
+
         public FillResult FillTest(Action<string> onStageChange)
         {
             FillResult f = new FillResult();
@@ -443,6 +518,7 @@ namespace TrueFlasher
                     {
                         f.WriteError = true;
                         f.ErrorText = "write failed at " + Gb(page * P) + ": " + ex.Message;
+                        NoteFreeze(f);
                         break;
                     }
                     page += n;
@@ -460,6 +536,8 @@ namespace TrueFlasher
                     if (f.WrittenBytes >= nextCheck || page == totalPages)
                     {
                         ui.Status("Stage 2  spot-checking older data at " + Gb(f.WrittenBytes) + " ...");
+                        ui.Progress(2, (double)f.WrittenBytes / TotalBytes, f.WrittenBytes,
+                            f.WrittenBytes / 1e6 / Math.Max(0.001, sw.Elapsed.TotalSeconds), "checking older data...");
                         long limit = page - cfg.RecentExclude / P;
                         if (limit < 1) limit = page;
                         Sample s = SampleCheck(run, limit, rng, suspect ? cfg.SamplePages * 4 : cfg.SamplePages);
@@ -505,6 +583,7 @@ namespace TrueFlasher
             {
                 f.DeviceGone = true;
                 f.ErrorText = ex.Message;
+                NoteFreeze(f);
             }
             f.WriteSeconds = sw.Elapsed.TotalSeconds;
             f.ReachedEnd = page == totalPages && !f.OutOfFlash && !f.WriteError && !f.DeviceGone;

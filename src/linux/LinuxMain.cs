@@ -44,7 +44,44 @@ namespace TrueFlasher
         double frac;
         string caption = "", speed = "", note = "";
         public DateTime Started = DateTime.Now;
-        public bool PanelEnabled;
+        public volatile bool PanelEnabled;
+        public IoMonitor Monitor;                 // set once the engine exists
+        public const double StallWarnSeconds = 30;
+        System.Threading.Thread ticker;
+        double lastPlainWarn;
+
+        /// <summary>Redraws once a second so the clock keeps moving and a hung drive gets noticed
+        /// even while the test thread is stuck inside a write the kernel cannot complete.</summary>
+        public void StartTicker()
+        {
+            ticker = new System.Threading.Thread(delegate()
+            {
+                while (PanelEnabled)
+                {
+                    System.Threading.Thread.Sleep(1000);
+                    lock (gate)
+                    {
+                        if (!PanelEnabled) break;
+                        if (tty) { ClearPanel(); DrawPanel(); }
+                        else PlainStallWarning();
+                    }
+                }
+            });
+            ticker.IsBackground = true;
+            ticker.Start();
+        }
+
+        void PlainStallWarning()
+        {
+            double s = Monitor != null ? Monitor.CurrentStallSeconds : 0;
+            if (s < StallWarnSeconds) { lastPlainWarn = 0; return; }
+            if (s - lastPlainWarn < 60 && lastPlainWarn > 0) return;
+            lastPlainWarn = s;
+            string msg = "WARNING: drive not responding for " + Engine.Eta(s) + " (" + Monitor.CurrentOp + "). " +
+                         "Fake drives often freeze when their real flash runs out - unplug it to finish with what is known.";
+            Console.WriteLine(msg);
+            if (log != null) { log.WriteLine(msg); log.Flush(); }
+        }
 
         public TermUi(StreamWriter log, bool tty) { this.log = log; this.tty = tty; }
 
@@ -165,15 +202,25 @@ namespace TrueFlasher
 
             // 4) title + elapsed + hint
             sb.Append("  " + Ansi.Gray + Fit(Title + "  ·  " + elapsed + "   [Q = stop this stage]", w - 2) + Ansi.Reset + '\n');
+            int lines = 4;
+
+            // 5-6) watchdog
+            double stall = Monitor != null ? Monitor.CurrentStallSeconds : 0;
+            if (stall >= StallWarnSeconds)
+            {
+                sb.Append("  " + Ansi.Yellow + Ansi.Bold + Fit("\u26A0 Drive not responding for " + Engine.Eta(stall) + "  (" + Monitor.CurrentOp + ")", w - 2) + Ansi.Reset + '\n');
+                sb.Append("  " + Ansi.Yellow + Fit("Fake drives often freeze when their real flash runs out. Unplug it to finish the test with what is known.", w - 2) + Ansi.Reset + '\n');
+                lines += 2;
+            }
 
             Console.Write(sb.ToString());
-            panelLines = 4;
+            panelLines = lines;
         }
     }
 
     static class LinuxProgram
     {
-        const string Version = "1.0.0";
+        const string Version = "1.0.1";
         static TermUi activeUi;
 
         static void Usage()
@@ -358,8 +405,10 @@ namespace TrueFlasher
                     if (err != null) { Console.WriteLine(Ansi.Red + "Cannot write to the drive: " + err + Ansi.Reset); return 1; }
 
                     Engine engine = new Engine(dev, ui, cfg);
+                    ui.Monitor = engine.Monitor;
                     ui.Started = DateTime.Now;
                     ui.PanelEnabled = true;
+                    ui.StartTicker();
                     Console.Write(Ansi.HideCursor);
                     if (quick || noProbe) { if (quick) { ui.Pills[1] = 3; ui.Pills[2] = 3; } if (noProbe) ui.Pills[0] = 3; }
 
@@ -370,6 +419,8 @@ namespace TrueFlasher
                         ui.Line("  Stage 1: " + probe.Behaviour + (probe.EstimateBytes > 0 ? "  (estimated real size " + Report.Size(probe.EstimateBytes) + ")" : ""),
                                 probe.EstimateBytes > 0 ? Ansi.Red : Ansi.Gray);
                     }
+                    if (probe != null && probe.DeviceGone)
+                        ui.Line("  The drive stopped answering during the quick probe - skipping the fill.", Ansi.Yellow);
                     if (!quick && (probe == null || !probe.DeviceGone))
                     {
                         ui.SetStage(2, "Stage 2 of 3 - filling with spot checks");
@@ -382,11 +433,26 @@ namespace TrueFlasher
                 }
             }
 
-            if (rep.SafeBytes > 0)
+            // a drive that froze / disconnected must be replugged before it can be partitioned
+            bool vanished = rep.RealIsLowerBound || rep.RealIsEstimate ||
+                            !File.Exists(target.Path) || !Directory.Exists("/sys/block/" + target.Name);
+            if (rep.RealIsEstimate)
+            {
+                Console.WriteLine();
+                Console.WriteLine("  " + Ansi.Bold + "Next:" + Ansi.Reset + " unplug and replug the drive, then measure it exactly with:");
+                Console.WriteLine("    sudo trueflasher --no-probe" + (vanished ? "" : " --device " + target.Path));
+            }
+            if (rep.SafeBytes > 0 && vanished)
+            {
+                Console.WriteLine();
+                Console.WriteLine(Ansi.Gray + "  The drive stopped responding. Unplug and replug it, then make it safe with:" + Ansi.Reset);
+                Console.WriteLine("    sudo trueflasher --device /dev/sdX --fix-mb " + (rep.SafeBytes >> 20) + Ansi.Gray + "    (check the name with --list)" + Ansi.Reset);
+            }
+            else if (rep.SafeBytes > 0)
             {
                 Console.WriteLine();
                 Console.WriteLine("  This drive can be made reliable at its " + Ansi.Bold + "real size" + Ansi.Reset + ": one partition of " +
-                    (rep.SafeBytes >> 20).ToString("N0") + " MB, labelled \"" + LinuxFixer.CleanLabel(LinuxFixer.DefaultLabel(rep.SafeBytes), rep.SafeBytes) + "\".");
+                    (rep.SafeBytes >> 20).ToString("N0") + " MiB, labelled \"" + LinuxFixer.CleanLabel(LinuxFixer.DefaultLabel(rep.SafeBytes), rep.SafeBytes) + "\".");
                 if (Confirm("Fix it now?"))
                     DoFix(target, rep.SafeBytes, LinuxFixer.DefaultLabel(rep.SafeBytes));
                 else

@@ -13,8 +13,8 @@ using System.Text;
 [assembly: AssemblyCompany("Adromedary")]
 [assembly: AssemblyProduct("True Flasher")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Adromedary - MIT License")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyFileVersion("1.0.1.0")]
 
 namespace TrueFlasher
 {
@@ -78,7 +78,7 @@ namespace TrueFlasher
 
     static class Program
     {
-        const string Version = "1.0.0";
+        const string Version = "1.0.1";
 
         static void Usage()
         {
@@ -217,6 +217,7 @@ namespace TrueFlasher
                     if (!Preflight(dev, ui)) return 1;
 
                     Engine engine = new Engine(dev, ui, cfg);
+                    StartWatchdog(engine.Monitor, ui);
                     DateTime t0 = DateTime.Now;
                     ProbeResult probe = null;
                     FillResult fill = null;
@@ -232,6 +233,8 @@ namespace TrueFlasher
                         if (probe.DeviceGone) ui.Line("  The drive disconnected during the probe.", ConsoleColor.Red);
                     }
 
+                    if (probe != null && probe.DeviceGone)
+                        ui.Line("  The drive stopped answering during the quick probe - skipping the fill.", ConsoleColor.Yellow);
                     if (!quick && (probe == null || !probe.DeviceGone))
                     {
                         ui.Line("Stage 2 - filling the drive with spot checks (stops as soon as data goes missing).", ConsoleColor.Cyan);
@@ -243,7 +246,18 @@ namespace TrueFlasher
                     PrintReport(ui, rep, target, DateTime.Now - t0);
                 }   // disk handle + volume locks released here
 
-                if (rep.SafeBytes > 0)
+                watchdogOn = false;
+                if (rep.RealIsEstimate || rep.RealIsLowerBound)
+                {
+                    // the drive froze or vanished - nothing more can be done until it is replugged
+                    Console.WriteLine();
+                    ui.Line("The drive stopped responding. Unplug it and plug it back in, then:", ConsoleColor.White);
+                    if (rep.RealIsEstimate)
+                        ui.Line("  measure it exactly:   TrueFlasherCLI.exe --no-probe");
+                    if (rep.SafeBytes > 0)
+                        ui.Line("  or make it safe now:  TrueFlasherCLI.exe --disk N --fix-mb " + (rep.SafeBytes >> 20) + "   (check N with --list)");
+                }
+                else if (rep.SafeBytes > 0)
                 {
                     Console.WriteLine();
                     Console.Write("Fix the drive now (partition to " + (rep.SafeBytes >> 20).ToString("N0") + " MB, label \"" +
@@ -292,6 +306,32 @@ namespace TrueFlasher
                 ui.Line("The drive now has no partition. Format it in Disk Management, or with diskpart:", ConsoleColor.White);
                 ui.Line("  select disk " + d.Number + " / clean / create partition primary / format fs=exfat quick / assign");
             }
+        }
+
+        static volatile bool watchdogOn;
+
+        /// <summary>Fake controllers often freeze once their real flash is full; the test thread is then
+        /// stuck inside a write. This thread keeps the user informed and tells them how to get out.</summary>
+        static void StartWatchdog(IoMonitor m, ConsoleUi ui)
+        {
+            watchdogOn = true;
+            System.Threading.Thread t = new System.Threading.Thread(delegate()
+            {
+                bool warned = false;
+                while (watchdogOn)
+                {
+                    System.Threading.Thread.Sleep(1000);
+                    double s = m.CurrentStallSeconds;
+                    if (s >= 30)
+                    {
+                        if (!warned) { ui.Line("", ConsoleColor.Gray); warned = true; }
+                        ui.Status("!! Drive not responding for " + Engine.Eta(s) + " (" + m.CurrentOp + ") - fake drives often freeze when full. Unplug it to finish.");
+                    }
+                    else warned = false;
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
         }
 
         static bool DoFix(ConsoleUi ui, DiskInfo d, long bytes, string label)

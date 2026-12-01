@@ -426,7 +426,10 @@ namespace TrueFlasher
     {
         ComboBox cbDrive;
         FlatBtn btnRefresh, btnStart, btnStop, btnFix, btnLog;
-        DarkCheck chkQuick;
+        DarkCheck chkQuick, chkSkip;
+        volatile IoMonitor monitor;        // set by the worker while a test runs
+        bool stalled;
+        const double StallWarnSeconds = 30;
         Pill[] pills;
         SmoothBar bar;
         Label lblStage, lblElapsed, lblDetail, lblVerdict, lblResult;
@@ -466,7 +469,11 @@ namespace TrueFlasher
             ResumeLayout(false);
 
             clock = new System.Windows.Forms.Timer { Interval = 1000 };
-            clock.Tick += delegate { lblElapsed.Text = "Elapsed  " + Engine.Eta((DateTime.Now - startedAt).TotalSeconds); };
+            clock.Tick += delegate
+            {
+                lblElapsed.Text = "Elapsed  " + Engine.Eta((DateTime.Now - startedAt).TotalSeconds);
+                CheckStall();
+            };
             deviceDebounce = new System.Windows.Forms.Timer { Interval = 1200 };
             deviceDebounce.Tick += delegate { deviceDebounce.Stop(); if (!running) RefreshDrives(); };
 
@@ -518,9 +525,15 @@ namespace TrueFlasher
             btnRefresh.Click += delegate { RefreshDrives(); };
             Controls.Add(btnRefresh);
 
-            chkQuick = new DarkCheck { Text = "Quick probe only  (about 1 minute - catches common fakes, but not drives that recycle data)",
-                                       Location = new Point(24, 146), Size = new Size(712, 24) };
+            chkQuick = new DarkCheck { Text = "Quick probe only  (~1 minute)", Location = new Point(24, 146), Size = new Size(250, 24) };
+            chkSkip = new DarkCheck { Text = "Skip quick probe  (re-test a drive that froze)", Location = new Point(290, 146), Size = new Size(446, 24) };
+            chkQuick.CheckedChanged += delegate { if (chkQuick.Checked) chkSkip.Checked = false; };
+            chkSkip.CheckedChanged += delegate { if (chkSkip.Checked) chkQuick.Checked = false; };
+            ToolTip tips = new ToolTip();
+            tips.SetToolTip(chkQuick, "Stage 1 only. Catches common fakes in about a minute, but not drives that recycle data.");
+            tips.SetToolTip(chkSkip, "Go straight to the fill test. Use this after a drive froze during the quick probe, to measure it exactly.");
             Controls.Add(chkQuick);
+            Controls.Add(chkSkip);
 
             btnStart = new FlatBtn("Start test", true) { Location = new Point(24, 176), Size = new Size(456, 44) };
             btnStart.Click += delegate { StartTest(); };
@@ -692,7 +705,7 @@ namespace TrueFlasher
             bool has = Selected() != null;
             btnStart.Enabled = has && !running;
             btnFix.Enabled = has && !running;
-            cbDrive.Enabled = btnRefresh.Enabled = chkQuick.Enabled = !running;
+            cbDrive.Enabled = btnRefresh.Enabled = chkQuick.Enabled = chkSkip.Enabled = !running;
             btnStop.Enabled = running;
         }
 
@@ -719,8 +732,9 @@ namespace TrueFlasher
             claimed = d.Size;
             txtLog.Clear();
             foreach (Pill p in pills) p.State = 0;
-            bool quick = chkQuick.Checked;
+            bool quick = chkQuick.Checked, skipProbe = chkSkip.Checked;
             if (quick) { pills[1].State = 3; pills[2].State = 3; }
+            if (skipProbe) pills[0].State = 3;
             ShowRunningResult();
             UpdateButtons();
             startedAt = DateTime.Now;
@@ -731,13 +745,13 @@ namespace TrueFlasher
             if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) dir = AppDomain.CurrentDomain.BaseDirectory;
             logPath = Path.Combine(dir, "TrueFlasher_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + "_disk" + d.Number + ".log");
 
-            Thread t = new Thread(delegate() { Worker(d, quick); });
+            Thread t = new Thread(delegate() { Worker(d, quick, skipProbe); });
             t.IsBackground = true;
             t.Name = "TrueFlasher test";
             t.Start();
         }
 
-        void Worker(DiskInfo d, bool quick)
+        void Worker(DiskInfo d, bool quick, bool skipProbe)
         {
             Report rep = null;
             string error = null;
@@ -759,13 +773,18 @@ namespace TrueFlasher
                     if (err != null) throw new IOException("Cannot write to the drive: " + err);
 
                     Engine engine = new Engine(dev, ui, new EngineConfig());
+                    monitor = engine.Monitor;
 
-                    Post(delegate { SetStage(1, "Stage 1 of 3  \u00B7  Quick probe"); });
-                    ui.Line("Stage 1 - quick probe...");
-                    probe = engine.QuickProbe();
-                    ui.Line("  " + probe.Behaviour + (probe.EstimateBytes > 0 ? "  (estimated real size " + Report.Size(probe.EstimateBytes) + ")" : ""));
+                    if (!skipProbe)
+                    {
+                        Post(delegate { SetStage(1, "Stage 1 of 3  \u00B7  Quick probe"); });
+                        ui.Line("Stage 1 - quick probe...");
+                        probe = engine.QuickProbe();
+                        ui.Line("  " + probe.Behaviour + (probe.EstimateBytes > 0 ? "  (estimated real size " + Report.Size(probe.EstimateBytes) + ")" : ""));
+                        if (probe.DeviceGone) ui.Line("  The drive stopped answering during the quick probe - skipping the fill.");
+                    }
 
-                    if (!quick && !probe.DeviceGone)
+                    if (!quick && (probe == null || !probe.DeviceGone))
                     {
                         Post(delegate { SetStage(2, "Stage 2 of 3  \u00B7  Filling with spot checks"); });
                         ui.Line("Stage 2 - fill with spot checks...");
@@ -776,6 +795,7 @@ namespace TrueFlasher
                         });
                     }
                     rep = Report.Build(d.Label, d.Size, probe, fill);
+                    monitor = null;
                 }
                 ui.Line("");
                 foreach (string l in rep.Lines) ui.Line(l);
@@ -797,9 +817,41 @@ namespace TrueFlasher
             Post(delegate { Finished(rep, error); });
         }
 
+        /// <summary>Called every second while a test runs. Fake controllers often freeze once their real
+        /// flash is full; the worker is then stuck inside a write Windows cannot complete, so the
+        /// window tells the user what is going on and how to get out of it.</summary>
+        void CheckStall()
+        {
+            IoMonitor m = monitor;
+            double s = m != null ? m.CurrentStallSeconds : 0;
+            if (s >= StallWarnSeconds)
+            {
+                if (!stalled)
+                {
+                    ShowResult(Theme.Amber, "Drive not responding",
+                        "Fake drives often freeze when their real flash runs out, and Windows can't cancel a frozen write.\r\n" +
+                        "Unplug the drive: True Flasher will then finish with what it has measured so far.");
+                }
+                stalled = true;
+                lblDetail.ForeColor = Theme.Amber;
+                lblDetail.Text = "\u26A0  Drive not responding for " + Engine.Eta(s) + "  (" + m.CurrentOp + ")";
+                if (bar.FillColor != Theme.Amber) { bar.FillColor = Theme.Amber; bar.Invalidate(); }
+                stCheck.Value = "Not responding  \u00B7  " + Engine.Eta(s);
+            }
+            else if (stalled && running)
+            {
+                stalled = false;                       // the drive came back on its own
+                lblDetail.ForeColor = Theme.Muted;
+                bar.FillColor = Theme.Teal; bar.Invalidate();
+                ShowRunningResult();
+            }
+        }
+
         void Finished(Report rep, string error)
         {
             running = false;
+            monitor = null;
+            if (stalled) { stalled = false; lblDetail.ForeColor = Theme.Muted; }
             clock.Stop();
             btnStop.Text = "■  Stop stage";
             lastReport = rep;
@@ -834,9 +886,20 @@ namespace TrueFlasher
             if (rep.How.Length > 0) sb.AppendLine(rep.How);
             if (rep.SafeBytes > 0)
                 sb.AppendLine("Press \"Fix drive\" to shrink it to " + (rep.SafeBytes >> 20).ToString("N0") +
-                              " MB so it can never lose files again.");
+                              " MiB so it can never lose files again.");
             else if (rep.Kind == VerdictKind.Genuine || rep.Kind == VerdictKind.Partial)
                 sb.AppendLine("The drive has no partition now - press \"Fix drive\" to format it.");
+            if (rep.RealIsEstimate || rep.RealIsLowerBound)
+            {
+                // the drive froze / vanished: it has to be replugged before anything else
+                sb.Length = 0;
+                sb.AppendLine("Real capacity:  " + (rep.RealIsEstimate ? "about " : "at least ") + Report.Size(rep.RealBytes) + "   (claims " + Engine.Gb(claimed) + ")");
+                sb.AppendLine(rep.How);
+                sb.AppendLine(rep.RealIsEstimate
+                    ? "Next: replug it, tick \"Skip quick probe\" and test again for a verified size."
+                    : "Next: replug it, then press \"Fix drive\" to shrink it to " + (rep.SafeBytes >> 20).ToString("N0") + " MiB.");
+                if (rep.RealIsEstimate) chkSkip.Checked = true;
+            }
             ShowResult(c, rep.Verdict, sb.ToString().TrimEnd());
             btnFix.Text = rep.SafeBytes > 0 ? "Fix drive..." : "Format...";
             if (rep.Kind == VerdictKind.Fake) SystemSounds.Exclamation.Play(); else SystemSounds.Asterisk.Play();
@@ -862,7 +925,6 @@ namespace TrueFlasher
         void ShowRunningResult()
         {
             bar.FillColor = Theme.Teal;
-            bar.Value = 0;
             ShowResult(Theme.Teal, "Testing...", "You can keep using your PC. The window will show the verdict here when done.\r\n" +
                 "\"Stop stage\" ends the current stage early; anything written is still verified.");
             lblVerdict.ForeColor = Theme.Teal;

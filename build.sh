@@ -29,7 +29,7 @@ if command -v dotnet >/dev/null 2>&1; then
       -p:PublishSingleFile=true -p:PublishTrimmed=true -p:DebugType=none -o "bin/$RID" --nologo -v quiet
   echo "  OK  bin/$RID/trueflasher"
   if [ "$RUN_TESTS" = 1 ]; then
-    echo; echo "Running simulation tests (needs about 2 GB of free RAM)..."; echo
+    echo; echo "Running simulation tests..."; echo
     dotnet run --project tests/SimTests.csproj -c Release --nologo
   fi
   echo; echo "Run it with:  sudo bin/$RID/trueflasher"
